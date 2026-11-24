@@ -198,7 +198,7 @@
   <header>
     <div>
       <h1>TCP NAT 演练台</h1>
-      <div class="sub">公网端口复用 / 冷却 / 回包路径体检 · 冷却 {{ cooldown_seconds }} 秒</div>
+      <div class="sub">公网端口复用 / 冷却 / 回包路径体检 · 冷却 {{ cooldown_seconds }} 秒 · 双 worker 共享 SQLite 状态</div>
     </div>
     <div class="clock" id="clock">演练时钟 —</div>
   </header>
@@ -371,6 +371,8 @@
 
     async function api(path, options) {
       const response = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, options));
+      const worker = response.headers && response.headers.get ? response.headers.get("X-Natlab-Worker") : null;
+      if (worker) state.workerPid = worker;
       let body = null;
       try { body = await response.json(); } catch (err) { body = null; }
       if (!response.ok) {
@@ -394,7 +396,8 @@
     function render(snapshot) {
       state.snapshot = snapshot;
       const clock = snapshot.clock;
-      $("clock").textContent = `演练时钟 ${clock.label}（${clock.now}s，冷却 ${clock.cooldown_seconds}s）`;
+      const worker = state.workerPid ? ` · worker ${state.workerPid}` : "";
+      $("clock").textContent = `演练时钟 ${clock.label}（${clock.now}s，冷却 ${clock.cooldown_seconds}s）${worker}`;
 
       const config = snapshot.config;
       $("pool-size").textContent = config ? String(config.size) : "—";

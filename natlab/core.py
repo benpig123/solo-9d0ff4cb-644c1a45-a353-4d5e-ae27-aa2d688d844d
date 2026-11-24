@@ -1,4 +1,4 @@
-"""TCP NAT 演练台的核心状态机。
+"""TCP NAT 演练台的核心状态机（SQLite 共享状态版）。
 
 设计约束（与页面上的演练规则一一对应）：
 
@@ -7,16 +7,24 @@
 * 连接关闭后，(公网端口, 原上游端点) 进入固定长度的冷却期，冷却期内不能再
   分配给该上游；其他上游不受影响。
 * 所有时间都使用"演练时钟"（虚拟秒），不依赖真实时间，方便值班员推进和复现。
-* 所有公开方法都在同一把可重入锁内完成校验和状态变更，Flask 多线程下也不会
-  出现检查/写入竞态。
+* 状态存放在 SQLite 中（见 natlab/db.py），多个 gunicorn worker 进程共享同一
+  张表。跨进程原子性由 ``BEGIN IMMEDIATE`` 写事务提供：
+  - 建连时在同一个写事务里扫描空闲端口并插入映射，两个进程同时抢最后一个
+    端口只会有一笔成功（另一笔看到已提交的映射后退避/报耗尽）；
+  - 关闭连接时删除映射和写入冷却记录在同一事务里提交，不存在“关了没冷却”
+    或“冷却了但连接还在”的中间状态；
+  - 查询走只读事务（WAL 快照），无需等待写锁，读到的永远是上次已提交的完整
+    状态；
+  - 未提交的写事务在进程退出时由 SQLite 回滚，已提交的演练数据继续可用。
 """
 
 from __future__ import annotations
 
 import ipaddress
-import threading
 from dataclasses import dataclass
 from typing import Any
+
+from .db import Database
 
 COOLDOWN_SECONDS = 60
 MIN_PORT = 1
@@ -174,21 +182,36 @@ class Cooldown:
 
 
 class NatTable:
-    """单个演练会话的 NAT 映射表。"""
+    """单个演练会话的 NAT 映射表，状态存放在 SQLite。
 
-    def __init__(self, *, cooldown_seconds: int = COOLDOWN_SECONDS, start_at: int = 0) -> None:
+    ``database`` 可注入已打开的 :class:`~natlab.db.Database`（测试用）；
+    ``db_path`` 指向两个 worker 共用的状态库文件；都不给时每个实例使用
+    自己的临时库，行为等同旧版的内存表。
+    """
+
+    def __init__(
+        self,
+        *,
+        cooldown_seconds: int = COOLDOWN_SECONDS,
+        start_at: int = 0,
+        db_path: str | None = None,
+        database: Database | None = None,
+    ) -> None:
         if cooldown_seconds < 0:
             raise ValueError("cooldown_seconds 不能为负数")
         if isinstance(start_at, bool) or not isinstance(start_at, int) or start_at < 0:
             raise ValueError("start_at 必须是非负整数")
-        self._lock = threading.RLock()
-        self.cooldown_seconds = cooldown_seconds
-        self._config: PublicConfig | None = None
-        self._now = start_at
-        self._seq = 0
-        self._connections: dict[int, Connection] = {}
-        self._active_index: dict[tuple[int, Endpoint], int] = {}
-        self._cooldowns: dict[tuple[int, Endpoint], Cooldown] = {}
+        if database is not None and db_path is not None:
+            raise ValueError("database 与 db_path 只能二选一")
+        self._db = database or Database(
+            db_path, cooldown_seconds=cooldown_seconds, start_at=start_at
+        )
+        # 以状态库中记录为准：两个 worker 从同一库读出同一个冷却时长。
+        self.cooldown_seconds = self._db.cooldown_seconds
+
+    @property
+    def db_path(self) -> str:
+        return self._db.path
 
     # ------------------------------------------------------------------ 配置与时钟
 
@@ -206,58 +229,64 @@ class NatTable:
         失去公网地址语义；replace=True 会先清空演练数据。
         """
 
-        with self._lock:
-            config = PublicConfig(
-                _parse_ip(public_ip, "公网 IP"),
-                _parse_port(port_min, "起始端口"),
-                _parse_port(port_max, "结束端口"),
+        config = PublicConfig(
+            _parse_ip(public_ip, "公网 IP"),
+            _parse_port(port_min, "起始端口"),
+            _parse_port(port_max, "结束端口"),
+        )
+        if config.port_min > config.port_max:
+            raise NatError(
+                "INVALID_RANGE",
+                f"起始端口 {config.port_min} 不能大于结束端口 {config.port_max}",
+                details={"field": "port_min"},
             )
-            if config.port_min > config.port_max:
-                raise NatError(
-                    "INVALID_RANGE",
-                    f"起始端口 {config.port_min} 不能大于结束端口 {config.port_max}",
-                    details={"field": "port_min"},
-                )
 
-            self._prune_expired()
-            changed = config != self._config
-            if changed and self._has_state() and not replace:
+        with self._db.write() as conn:
+            now = self._now(conn)
+            self._prune_expired(conn, now)
+            current = self._config(conn)
+            changed = config != current
+            active, cooling = self._state_counts(conn)
+            if changed and (active or cooling) and not replace:
                 raise NatError(
                     "CONFIG_LOCKED",
                     "当前存在演练数据，修改公网配置前请先清空演练数据",
                     status=409,
-                    details={
-                        "active_connections": len(self._connections),
-                        "cooldowns": len(self._cooldowns),
-                    },
+                    details={"active_connections": active, "cooldowns": cooling},
                 )
-            if replace or (changed and not self._has_state()):
-                # 没有存活映射时顺带清掉历史序号与已过期冷却，得到干净会话。
-                self._clear_state()
-            self._config = config
+            if replace or (changed and not (active or cooling)):
+                # 没有存活映射时顺带清掉已过期冷却，得到干净会话；序号保持
+                # 单调递增，避免清空后用旧编号误关新连接。
+                conn.execute("DELETE FROM connections")
+                conn.execute("DELETE FROM cooldowns")
+            conn.execute(
+                "UPDATE meta SET public_ip = ?, port_min = ?, port_max = ? WHERE id = 1",
+                (config.public_ip, config.port_min, config.port_max),
+            )
             return {"config": config.to_dict(), "changed": changed}
 
     def reset(self) -> dict[str, Any]:
         """清空连接与冷却，保留公网配置和演练时钟。"""
 
-        with self._lock:
-            removed = len(self._connections) + len(self._cooldowns)
-            self._clear_state()
+        with self._db.write() as conn:
+            removed = sum(self._state_counts(conn))
+            conn.execute("DELETE FROM connections")
+            conn.execute("DELETE FROM cooldowns")
             return {"removed": removed}
 
     def advance(self, seconds: Any) -> dict[str, Any]:
         """推进演练时钟并清理已到期冷却。"""
 
         amount = _parse_seconds(seconds)
-        with self._lock:
-            self._now += amount
-            before = len(self._cooldowns)
-            self._prune_expired()
+        with self._db.write() as conn:
+            now = self._now(conn) + amount
+            conn.execute("UPDATE meta SET now = ? WHERE id = 1", (now,))
+            expired = self._prune_expired(conn, now)
             return {
                 "advanced_seconds": amount,
-                "now": self._now,
-                "now_label": format_elapsed(self._now),
-                "expired_cooldowns": before - len(self._cooldowns),
+                "now": now,
+                "now_label": format_elapsed(now),
+                "expired_cooldowns": expired,
             }
 
     # ------------------------------------------------------------------ 建连与关闭
@@ -269,15 +298,15 @@ class NatTable:
         upstream_ip: Any,
         upstream_port: Any,
     ) -> dict[str, Any]:
-        """模拟内网端点向指定上游发起连接，返回分到的公网端口。"""
+        """模拟内网端点向指定上游发起连接，返回分到的公网端口。
 
-        with self._lock:
-            if self._config is None:
-                raise NatError(
-                    "CONFIG_MISSING",
-                    "请先设置公网 IP 与端口范围",
-                    status=409,
-                )
+        整个“扫描空闲端口 + 插入映射 + 递增序号”在同一个 IMMEDIATE 写事务
+        内完成；跨进程同时申请最后一个公网端口时只有一笔能提交，另一笔在
+        锁释放后看到已占用的端口并继续找下一个（或报耗尽）。
+        """
+
+        with self._db.write() as conn:
+            config = self._require_config(conn)
             internal = Endpoint(
                 _parse_ip(internal_ip, "内网 IP"),
                 _parse_port(internal_port, "内网端口"),
@@ -286,61 +315,107 @@ class NatTable:
                 _parse_ip(upstream_ip, "上游 IP"),
                 _parse_port(upstream_port, "上游端口"),
             )
-            self._prune_expired()
-            config = self._config
+            now = self._now(conn)
+            self._prune_expired(conn, now)
 
+            blocked = self._blocked_ports(conn, upstream)
             for port in range(config.port_min, config.port_max + 1):
-                key = (port, upstream)
-                if key not in self._active_index and key not in self._cooldowns:
-                    self._seq += 1
+                if port not in blocked:
+                    seq = self._next_seq(conn)
+                    conn.execute(
+                        """
+                        INSERT INTO connections
+                            (id, internal_ip, internal_port, upstream_ip,
+                             upstream_port, public_port, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            seq,
+                            internal.ip,
+                            internal.port,
+                            upstream.ip,
+                            upstream.port,
+                            port,
+                            now,
+                        ),
+                    )
                     connection = Connection(
-                        id=self._seq,
+                        id=seq,
                         internal=internal,
                         upstream=upstream,
                         public_port=port,
-                        created_at=self._now,
+                        created_at=now,
                     )
-                    self._connections[connection.id] = connection
-                    self._active_index[key] = connection.id
-                    return self._connection_dict(connection)
+                    return self._connection_dict(connection, config, now)
 
-            raise self._exhausted_error(upstream)
+            raise self._exhausted_error(conn, upstream, config)
 
     def close_connection(self, connection_id: Any) -> dict[str, Any]:
-        """关闭连接，并让 (公网端口, 原上游) 进入冷却。"""
+        """关闭连接，并让 (公网端口, 原上游) 进入冷却。
 
-        with self._lock:
-            if isinstance(connection_id, bool):
-                raise NatError("INVALID_INPUT", "连接编号必须是整数")
-            if isinstance(connection_id, int):
-                conn_id = connection_id
-            elif isinstance(connection_id, str) and _is_ascii_digits(connection_id.strip()):
-                conn_id = int(connection_id.strip())
-            elif isinstance(connection_id, float) and connection_id.is_integer():
-                conn_id = int(connection_id)
-            else:
-                raise NatError("INVALID_INPUT", "连接编号必须是整数")
+        删除连接与写入冷却记录在同一个写事务里提交，两个效果要么都生效，
+        要么都不生效。
+        """
 
-            self._prune_expired()
-            connection = self._connections.get(conn_id)
-            if connection is None:
+        if isinstance(connection_id, bool):
+            raise NatError("INVALID_INPUT", "连接编号必须是整数")
+        if isinstance(connection_id, int):
+            conn_id = connection_id
+        elif isinstance(connection_id, str) and _is_ascii_digits(connection_id.strip()):
+            conn_id = int(connection_id.strip())
+        elif isinstance(connection_id, float) and connection_id.is_integer():
+            conn_id = int(connection_id)
+        else:
+            raise NatError("INVALID_INPUT", "连接编号必须是整数")
+
+        with self._db.write() as conn:
+            config = self._config(conn)
+            now = self._now(conn)
+            self._prune_expired(conn, now)
+            row = conn.execute(
+                "SELECT * FROM connections WHERE id = ?", (conn_id,)
+            ).fetchone()
+            if row is None:
                 raise NatError("CONNECTION_NOT_FOUND", "连接不存在或已经关闭", status=404)
 
-            closed = self._connection_dict(connection)
-            del self._connections[conn_id]
-            self._active_index.pop((connection.public_port, connection.upstream), None)
+            connection = self._row_connection(row)
+            closed = self._connection_dict(connection, config, now)
+            conn.execute("DELETE FROM connections WHERE id = ?", (conn_id,))
             cooldown = Cooldown(
                 public_port=connection.public_port,
                 upstream=connection.upstream,
                 internal=connection.internal,
                 connection_id=connection.id,
-                closed_at=self._now,
-                until=self._now + self.cooldown_seconds,
+                closed_at=now,
+                until=now + self.cooldown_seconds,
             )
-            self._cooldowns[(cooldown.public_port, cooldown.upstream)] = cooldown
+            conn.execute(
+                """
+                INSERT INTO cooldowns
+                    (public_port, upstream_ip, upstream_port, internal_ip,
+                     internal_port, connection_id, closed_at, until)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (public_port, upstream_ip, upstream_port) DO UPDATE SET
+                    internal_ip = excluded.internal_ip,
+                    internal_port = excluded.internal_port,
+                    connection_id = excluded.connection_id,
+                    closed_at = excluded.closed_at,
+                    until = excluded.until
+                """,
+                (
+                    cooldown.public_port,
+                    cooldown.upstream.ip,
+                    cooldown.upstream.port,
+                    cooldown.internal.ip,
+                    cooldown.internal.port,
+                    cooldown.connection_id,
+                    cooldown.closed_at,
+                    cooldown.until,
+                ),
+            )
             return {
                 "closed": closed,
-                "cooldown": self._cooldown_dict(cooldown),
+                "cooldown": self._cooldown_dict(cooldown, config, now),
             }
 
     # ------------------------------------------------------------------ 回包模拟
@@ -353,20 +428,14 @@ class NatTable:
     ) -> dict[str, Any]:
         """模拟上游向公网端口回包，返回送达的内网端点或丢弃原因。"""
 
-        with self._lock:
-            if self._config is None:
-                raise NatError(
-                    "CONFIG_MISSING",
-                    "请先设置公网 IP 与端口范围",
-                    status=409,
-                )
+        with self._db.read() as conn:
+            config = self._require_config(conn)
             upstream = Endpoint(
                 _parse_ip(upstream_ip, "上游 IP"),
                 _parse_port(upstream_port, "上游端口"),
             )
             port = _parse_port(public_port, "公网端口")
-            self._prune_expired()
-            config = self._config
+            now = self._now(conn)
             base: dict[str, Any] = {
                 "public": {
                     "ip": config.public_ip,
@@ -374,14 +443,19 @@ class NatTable:
                     "label": format_host_port(config.public_ip, port),
                 },
                 "upstream": upstream.to_dict(),
-                "at": self._now,
-                "at_label": format_elapsed(self._now),
+                "at": now,
+                "at_label": format_elapsed(now),
             }
-            key = (port, upstream)
 
-            conn_id = self._active_index.get(key)
-            if conn_id is not None:
-                connection = self._connections[conn_id]
+            row = conn.execute(
+                """
+                SELECT * FROM connections
+                WHERE public_port = ? AND upstream_ip = ? AND upstream_port = ?
+                """,
+                (port, upstream.ip, upstream.port),
+            ).fetchone()
+            if row is not None:
+                connection = self._row_connection(row)
                 return {
                     "outcome": "delivered",
                     "connection_id": connection.id,
@@ -389,9 +463,17 @@ class NatTable:
                     **base,
                 }
 
-            cooldown = self._cooldowns.get(key)
-            if cooldown is not None:
-                remaining = max(0, cooldown.until - self._now)
+            cooldown_row = conn.execute(
+                """
+                SELECT * FROM cooldowns
+                WHERE public_port = ? AND upstream_ip = ? AND upstream_port = ?
+                  AND until > ?
+                """,
+                (port, upstream.ip, upstream.port, now),
+            ).fetchone()
+            if cooldown_row is not None:
+                cooldown = self._row_cooldown(cooldown_row)
+                remaining = max(0, cooldown.until - now)
                 return {
                     "outcome": "dropped",
                     "reason_code": "COOLDOWN_LATE",
@@ -422,22 +504,10 @@ class NatTable:
                     **base,
                 }
 
-            other_upstreams = sorted(
-                {
-                    connection.upstream
-                    for connection in self._connections.values()
-                    if connection.public_port == port
-                },
-                key=lambda endpoint: (endpoint.ip, endpoint.port),
-            )
-            cooling_upstreams = sorted(
-                {
-                    cooldown.upstream
-                    for cooldown in self._cooldowns.values()
-                    if cooldown.public_port == port
-                },
-                key=lambda endpoint: (endpoint.ip, endpoint.port),
-            )
+            other_upstreams = self._port_owners(conn, port)
+            cooling_upstreams = [
+                cooldown.upstream for cooldown in self._port_cooldowns(conn, port, now)
+            ]
             if other_upstreams:
                 labels = "、".join(endpoint.label for endpoint in other_upstreams)
                 return {
@@ -478,21 +548,39 @@ class NatTable:
     # ------------------------------------------------------------------ 快照
 
     def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            self._prune_expired()
-            return self._snapshot()
+        """只读快照：不取写锁、不清库，读到的总是上次已提交的完整状态。"""
 
-    def _snapshot(self) -> dict[str, Any]:
-        config = self._config
-        connections = sorted(
-            self._connections.values(),
-            key=lambda item: (item.public_port, item.upstream.ip, item.upstream.port, item.id),
-        )
-        cooldowns = sorted(
-            self._cooldowns.values(),
-            key=lambda item: (item.until, item.public_port, item.upstream.ip, item.upstream.port),
-        )
+        with self._db.read() as conn:
+            config = self._config(conn)
+            now = self._now(conn)
+            connections = [
+                self._row_connection(row)
+                for row in conn.execute(
+                    """
+                    SELECT * FROM connections
+                    ORDER BY public_port, upstream_ip, upstream_port, id
+                    """
+                )
+            ]
+            cooldowns = [
+                self._row_cooldown(row)
+                for row in conn.execute(
+                    """
+                    SELECT * FROM cooldowns WHERE until > ?
+                    ORDER BY until, public_port, upstream_ip, upstream_port
+                    """,
+                    (now,),
+                )
+            ]
+            return self._snapshot(config, now, connections, cooldowns)
 
+    def _snapshot(
+        self,
+        config: PublicConfig | None,
+        now: int,
+        connections: list[Connection],
+        cooldowns: list[Cooldown],
+    ) -> dict[str, Any]:
         upstreams = sorted(
             {connection.upstream for connection in connections}
             | {cooldown.upstream for cooldown in cooldowns},
@@ -529,12 +617,16 @@ class NatTable:
         return {
             "config": config.to_dict() if config is not None else None,
             "clock": {
-                "now": self._now,
-                "label": format_elapsed(self._now),
+                "now": now,
+                "label": format_elapsed(now),
                 "cooldown_seconds": self.cooldown_seconds,
             },
-            "connections": [self._connection_dict(connection) for connection in connections],
-            "cooldowns": [self._cooldown_dict(cooldown) for cooldown in cooldowns],
+            "connections": [
+                self._connection_dict(connection, config, now) for connection in connections
+            ],
+            "cooldowns": [
+                self._cooldown_dict(cooldown, config, now) for cooldown in cooldowns
+            ],
             "upstreams": upstream_summaries,
             "summary": {
                 "active_connections": len(connections),
@@ -543,10 +635,14 @@ class NatTable:
             },
         }
 
-    # ------------------------------------------------------------------ 内部工具
+    # ------------------------------------------------------------------ 行/字典转换
 
-    def _connection_dict(self, connection: Connection) -> dict[str, Any]:
-        config = self._config
+    def _connection_dict(
+        self,
+        connection: Connection,
+        config: PublicConfig | None,
+        now: int,
+    ) -> dict[str, Any]:
         public = None
         if config is not None:
             public = {
@@ -561,11 +657,15 @@ class NatTable:
             "public": public,
             "created_at": connection.created_at,
             "created_label": format_elapsed(connection.created_at),
-            "age_seconds": self._now - connection.created_at,
+            "age_seconds": now - connection.created_at,
         }
 
-    def _cooldown_dict(self, cooldown: Cooldown) -> dict[str, Any]:
-        config = self._config
+    def _cooldown_dict(
+        self,
+        cooldown: Cooldown,
+        config: PublicConfig | None,
+        now: int,
+    ) -> dict[str, Any]:
         public = None
         if config is not None:
             public = {
@@ -583,21 +683,136 @@ class NatTable:
             "closed_at_label": format_elapsed(cooldown.closed_at),
             "cooldown_until": cooldown.until,
             "cooldown_until_label": format_elapsed(cooldown.until),
-            "remaining_seconds": max(0, cooldown.until - self._now),
+            "remaining_seconds": max(0, cooldown.until - now),
         }
 
-    def _exhausted_error(self, upstream: Endpoint) -> NatError:
-        config = self._config
-        assert config is not None
+    @staticmethod
+    def _row_connection(row: Any) -> Connection:
+        return Connection(
+            id=int(row["id"]),
+            internal=Endpoint(row["internal_ip"], int(row["internal_port"])),
+            upstream=Endpoint(row["upstream_ip"], int(row["upstream_port"])),
+            public_port=int(row["public_port"]),
+            created_at=int(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_cooldown(row: Any) -> Cooldown:
+        return Cooldown(
+            public_port=int(row["public_port"]),
+            upstream=Endpoint(row["upstream_ip"], int(row["upstream_port"])),
+            internal=Endpoint(row["internal_ip"], int(row["internal_port"])),
+            connection_id=int(row["connection_id"]),
+            closed_at=int(row["closed_at"]),
+            until=int(row["until"]),
+        )
+
+    # ------------------------------------------------------------------ 查询工具
+
+    @staticmethod
+    def _now(conn: Any) -> int:
+        row = conn.execute("SELECT now FROM meta WHERE id = 1").fetchone()
+        return int(row[0])
+
+    @staticmethod
+    def _next_seq(conn: Any) -> int:
+        conn.execute("UPDATE meta SET seq = seq + 1 WHERE id = 1")
+        row = conn.execute("SELECT seq FROM meta WHERE id = 1").fetchone()
+        return int(row[0])
+
+    @staticmethod
+    def _config(conn: Any) -> PublicConfig | None:
+        row = conn.execute(
+            "SELECT public_ip, port_min, port_max FROM meta WHERE id = 1"
+        ).fetchone()
+        if row["public_ip"] is None:
+            return None
+        return PublicConfig(
+            row["public_ip"], int(row["port_min"]), int(row["port_max"])
+        )
+
+    def _require_config(self, conn: Any) -> PublicConfig:
+        config = self._config(conn)
+        if config is None:
+            raise NatError(
+                "CONFIG_MISSING",
+                "请先设置公网 IP 与端口范围",
+                status=409,
+            )
+        return config
+
+    @staticmethod
+    def _state_counts(conn: Any) -> tuple[int, int]:
+        active = conn.execute("SELECT COUNT(*) FROM connections").fetchone()[0]
+        cooling = conn.execute("SELECT COUNT(*) FROM cooldowns").fetchone()[0]
+        return int(active), int(cooling)
+
+    @staticmethod
+    def _prune_expired(conn: Any, now: int) -> int:
+        cursor = conn.execute("DELETE FROM cooldowns WHERE until <= ?", (now,))
+        return max(0, cursor.rowcount)
+
+    @staticmethod
+    def _blocked_ports(conn: Any, upstream: Endpoint) -> set[int]:
+        rows = conn.execute(
+            """
+            SELECT public_port FROM connections
+            WHERE upstream_ip = ? AND upstream_port = ?
+            UNION
+            SELECT public_port FROM cooldowns
+            WHERE upstream_ip = ? AND upstream_port = ?
+            """,
+            (upstream.ip, upstream.port, upstream.ip, upstream.port),
+        )
+        return {int(row[0]) for row in rows}
+
+    @staticmethod
+    def _port_owners(conn: Any, port: int) -> list[Endpoint]:
+        rows = conn.execute(
+            "SELECT DISTINCT upstream_ip, upstream_port FROM connections WHERE public_port = ?",
+            (port,),
+        )
+        return sorted(
+            (Endpoint(row["upstream_ip"], int(row["upstream_port"])) for row in rows),
+            key=lambda endpoint: (endpoint.ip, endpoint.port),
+        )
+
+    @staticmethod
+    def _port_cooldowns(conn: Any, port: int, now: int) -> list[Cooldown]:
+        rows = conn.execute(
+            "SELECT * FROM cooldowns WHERE public_port = ? AND until > ?",
+            (port, now),
+        )
+        return sorted(
+            (NatTable._row_cooldown(row) for row in rows),
+            key=lambda item: (item.upstream.ip, item.upstream.port),
+        )
+
+    def _exhausted_error(
+        self,
+        conn: Any,
+        upstream: Endpoint,
+        config: PublicConfig,
+    ) -> NatError:
         active_ports = sorted(
-            connection.public_port
-            for connection in self._connections.values()
-            if connection.upstream == upstream
+            int(row[0])
+            for row in conn.execute(
+                """
+                SELECT public_port FROM connections
+                WHERE upstream_ip = ? AND upstream_port = ?
+                """,
+                (upstream.ip, upstream.port),
+            )
         )
         cooling_ports = sorted(
-            cooldown.public_port
-            for cooldown in self._cooldowns.values()
-            if cooldown.upstream == upstream
+            int(row[0])
+            for row in conn.execute(
+                """
+                SELECT public_port FROM cooldowns
+                WHERE upstream_ip = ? AND upstream_port = ?
+                """,
+                (upstream.ip, upstream.port),
+            )
         )
         blocked = len(active_ports) + len(cooling_ports)
         return NatError(
@@ -621,19 +836,3 @@ class NatTable:
                 "hint": "推进演练时钟待冷却结束后重试，或扩大公网端口范围",
             },
         )
-
-    def _prune_expired(self) -> None:
-        expired = [
-            key for key, cooldown in self._cooldowns.items() if cooldown.until <= self._now
-        ]
-        for key in expired:
-            del self._cooldowns[key]
-
-    def _has_state(self) -> bool:
-        return bool(self._connections or self._cooldowns)
-
-    def _clear_state(self) -> None:
-        self._connections.clear()
-        self._active_index.clear()
-        self._cooldowns.clear()
-        # 故意不重置 _seq：连接编号保持单调递增，避免清空后用旧编号误关新连接。

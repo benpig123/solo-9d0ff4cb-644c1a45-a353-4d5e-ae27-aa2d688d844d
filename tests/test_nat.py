@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import os
+import tempfile
 import threading
 import unittest
 
@@ -298,7 +300,10 @@ class ConfigAndValidationTests(unittest.TestCase):
 
 class ApiTests(unittest.TestCase):
     def setUp(self):
-        self.app = create_app(cooldown_seconds=60)
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="natlab-test-")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.db_path = os.path.join(self.tmpdir.name, "state.sqlite3")
+        self.app = create_app(cooldown_seconds=60, db_path=self.db_path)
         self.client = self.app.test_client()
         response = self.client.post(
             "/api/config",
@@ -312,6 +317,7 @@ class ApiTests(unittest.TestCase):
     def test_page_renders(self):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
+        self.assertIn("X-Natlab-Worker", response.headers)
         html = response.get_data(as_text=True)
         for marker in ("模拟建连", "模拟上游回包", "推进", "冷却"):
             self.assertIn(marker, html)
@@ -397,7 +403,7 @@ class ApiTests(unittest.TestCase):
             os.environ["NATLAB_COOLDOWN_SECONDS"] = "15"
             self.assertEqual(_cooldown_from_env(60), 15)
             os.environ["NATLAB_COOLDOWN_SECONDS"] = ""
-            self.assertEqual(_cooldown_from_env(60), 60)
+            self.assertIsNone(_cooldown_from_env(60))
             for bad in ("abc", "-5"):
                 os.environ["NATLAB_COOLDOWN_SECONDS"] = bad
                 with self.subTest(value=bad):

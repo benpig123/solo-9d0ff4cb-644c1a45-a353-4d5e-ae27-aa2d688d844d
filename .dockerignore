@@ -7,3 +7,6 @@ __pycache__/
 tests/
 README.md
 docker-compose.yml
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

@@ -8,6 +8,12 @@ services:
     environment:
       # 冷却时长（演练秒），默认 60 秒；改小便于本地演示。
       NATLAB_COOLDOWN_SECONDS: "${NATLAB_COOLDOWN_SECONDS:-60}"
+      # 两个 worker 共用同一个 SQLite 文件（WAL 模式）。
+      NATLAB_DB_PATH: "/data/natlab.sqlite3"
+    volumes:
+      # 命名卷：容器重建、worker 重启后已提交的演练仍可继续。
+      # 想彻底重来：docker compose down -v
+      - natlab-data:/data
     healthcheck:
       test:
         - CMD
@@ -19,3 +25,6 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
+
+volumes:
+  natlab-data:
